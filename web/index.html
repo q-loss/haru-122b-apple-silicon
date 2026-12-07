@@ -6,7 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <title>Haru 122B Live Call · Apple Silicon Metal</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/haru/styles.css?v=20261206d">
+  <link rel="stylesheet" href="/haru/styles.css?v=20261207a">
 </head>
 <body>
   <a href="#main-content" class="skip-link visually-hidden">メインコンテンツへ移動</a>
@@ -87,8 +87,8 @@
               <input id="card-name" type="text" value="ハル" autocomplete="off">
             </div>
             <div class="field">
-              <label for="card-other-name">あなたの名前</label>
-              <input id="card-other-name" type="text" value="あなた" autocomplete="off">
+              <label for="card-other-name">あなたの名前（任意）</label>
+              <input id="card-other-name" type="text" value="" placeholder="空欄のほうが自然な呼び方になるよ" autocomplete="off">
             </div>
             <div class="field">
               <label for="card-language">言語</label>
@@ -139,8 +139,16 @@
         <div class="side-stack">
           <div class="card">
             <div class="card-head">
-              <h2>マイク入力チェック</h2>
+              <h2>マイク・音声環境</h2>
               <button type="button" class="chip-btn accent-outline" id="mic-test-btn" aria-pressed="false">マイクテスト</button>
+            </div>
+            <div class="field">
+              <label for="audio-env-mode">再生・マイク環境</label>
+              <select id="audio-env-mode">
+                <option value="speaker" selected>🔊 スピーカー（Chrome エコー除去強化）</option>
+                <option value="headset">🎧 イヤホン / ヘッドホン（生音声・高精細）</option>
+              </select>
+              <span class="field-hint" id="audio-env-hint">スピーカー時は &lt;audio&gt; 経由再生でブラウザのエコー除去を効かせるよ。イヤホンなら生音声で聞き取り精度がさらに上がるよ。</span>
             </div>
             <div class="field">
               <label for="mic-device-select">使用するマイク</label>
@@ -148,11 +156,17 @@
                 <option value="">システム既定のマイク</option>
               </select>
             </div>
+            <div class="field field-checkbox">
+              <label for="opt-mic-leveler" class="checkbox-label">
+                <input id="opt-mic-leveler" type="checkbox" checked>
+                <span>マイク自動音量補正（小音量でも聞き取りやすくする）</span>
+              </label>
+            </div>
             <div class="mic-meter-wrap" id="mic-meter-wrap">
               <div class="mic-meter-track" aria-hidden="true">
                 <div class="mic-meter-fill" id="mic-test-meter" style="width: 0%"></div>
               </div>
-              <span class="mic-meter-status" id="mic-test-status">テストを押すとマイクの入力音量を確認できるよ</span>
+              <span class="mic-meter-status" id="mic-test-status">テストを押すとマイクの入力音量 (dBFS) を確認できるよ</span>
             </div>
           </div>
 
@@ -263,6 +277,7 @@
         <div class="io-health-strip" id="io-health-strip">
           <span class="io-chip" id="tx-chip"><span class="io-dot tx" id="tx-dot"></span>送信 <strong id="tx-frames">0</strong>f</span>
           <span class="io-chip" id="rx-chip"><span class="io-dot rx" id="rx-dot"></span>受信 <strong id="rx-frames">0</strong>f</span>
+          <span class="io-chip">入力 <strong id="mic-db">--</strong> dB</span>
           <span class="io-chip">再生バッファ <strong id="play-buf-ms">--</strong> ms</span>
           <span class="io-chip" id="wsola-chip" hidden>WSOLA補正 <strong id="wsola-ms">0</strong> ms</span>
           <span class="io-chip warn" id="mic-warn-chip" hidden>⚠ マイク入力が小さいか無音です</span>
@@ -300,26 +315,35 @@
           <label for="opt-guidance">Guidance Scale (CFG)</label>
           <output id="val-guidance" for="opt-guidance">1.5</output>
         </div>
-        <input id="opt-guidance" type="range" min="1.0" max="3.0" step="0.1" value="1.5">
-        <p class="field-hint">高いほどテキスト・声質への忠実度が上がる（推奨 1.3〜1.8）。</p>
+        <input id="opt-guidance" type="range" min="1.0" max="2.0" step="0.1" value="1.5">
+        <p class="field-hint">有効範囲 1.0〜2.0（公式既定 1.5）。高いほどはっきり話す。</p>
       </div>
 
       <div class="range-field">
         <div class="range-head">
-          <label for="opt-eop-bias">発話継続バイアス (eop_bias)</label>
+          <label for="opt-eop-bias">発話開始バイアス (eop_bias)</label>
           <output id="val-eop-bias" for="opt-eop-bias">0.0</output>
         </div>
         <input id="opt-eop-bias" type="range" min="-2.0" max="2.0" step="0.1" value="0.0">
-        <p class="field-hint">マイナスにするとより長く話しやすく、プラスにすると早めに間を空ける。</p>
+        <p class="field-hint">プラスにすると早めに話し始めやすく、マイナスにすると聞き役に徹しやすい（既定 0.0）。</p>
       </div>
 
       <div class="range-field">
         <div class="range-head">
           <label for="opt-temperature">Temperature</label>
-          <output id="val-temperature" for="opt-temperature">0.7</output>
+          <output id="val-temperature" for="opt-temperature">0.70</output>
         </div>
-        <input id="opt-temperature" type="range" min="0.1" max="1.2" step="0.05" value="0.7">
-        <p class="field-hint">低めで安定した応答、高めで表現豊かな雑談になる。</p>
+        <input id="opt-temperature" type="range" min="0.4" max="1.1" step="0.05" value="0.7">
+        <p class="field-hint">公式既定 0.70。下げすぎると無言が増えるので 0.60〜0.75 が安定するよ。</p>
+      </div>
+
+      <div class="range-field">
+        <div class="range-head">
+          <label for="opt-top-p">Top-P</label>
+          <output id="val-top-p" for="opt-top-p">1.00</output>
+        </div>
+        <input id="opt-top-p" type="range" min="0.7" max="1.0" step="0.05" value="1.0">
+        <p class="field-hint">公式既定 1.00。0.90〜0.95 にすると変な語彙の飛びを抑えやすい。</p>
       </div>
 
       <div class="field">
@@ -367,6 +391,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="/haru/app.js?v=20261206d"></script>
+  <script type="module" src="/haru/app.js?v=20261207a"></script>
 </body>
 </html>

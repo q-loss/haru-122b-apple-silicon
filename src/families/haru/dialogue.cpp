@@ -220,7 +220,21 @@ DialogueFrame Dialogue::step(const std::vector<float> & user, Randomness & r, Di
     const Clock::time_point encoding = Clock::now();
     const std::vector<float> mean = codec_.encode(user);
     times_.encode += seconds_since(encoding);
-    const std::vector<float> latent = sample(mean, r);
+    static const float user_noise_mult = []() {
+        const char * s = std::getenv("HARU_USER_NOISE_SCALE");
+        return (s && *s) ? std::max(0.0f, (float) std::atof(s)) : 1.0f;
+    }();
+    std::vector<float> latent;
+    if (user_noise_mult == 0.0f) {
+        latent = mean;
+    } else if (user_noise_mult == 1.0f) {
+        latent = sample(mean, r);
+    } else {
+        const float saved = noise_std_;
+        noise_std_ *= user_noise_mult;
+        latent = sample(mean, r);
+        noise_std_ = saved;
+    }
     if (stages) {
         stages->user_means.insert(stages->user_means.end(), mean.begin(), mean.end());
         stages->user_latents.insert(stages->user_latents.end(), latent.begin(), latent.end());

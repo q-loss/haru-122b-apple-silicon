@@ -1,8 +1,8 @@
 // Haru 122B Live Call — Official-style full-duplex phone UI powered by speech.cpp + Haru-Strata
 
 const $ = (id) => document.getElementById(id);
-const ASSET_VER = '20261206d';
-const STORAGE_KEY = 'haru122b_prefs_v2';
+const ASSET_VER = '20261207a';
+const STORAGE_KEY = 'haru122b_prefs_v3';
 
 const Palette = {
   user: ['#a3d977', '#3fb984', '#e8d36a'],
@@ -14,18 +14,18 @@ const Palette = {
 const PRESETS = {
   'haru-ja': {
     name: 'ハル',
-    other_name: 'あなた',
+    other_name: '',
     language: 'ja',
     gender: 'female',
     backchannel: 'mid',
-    persona: '明るくて聞き上手な友達。自然な日本語の話し言葉で、テンポよく楽しく会話する。',
+    persona: '明るくて聞き上手な友達。相手の話をよく聞いて、自然な日本語の話し言葉でテンポよく楽しく会話する。',
     relationship: '気心の知れた親しい友達',
     situation: '夜のちょっとした雑談電話',
     speak_first: true,
   },
   'aoi-ja': {
     name: 'アオイ',
-    other_name: 'あなた',
+    other_name: '',
     language: 'ja',
     gender: 'female',
     backchannel: 'high',
@@ -36,7 +36,7 @@ const PRESETS = {
   },
   'kenji-ja': {
     name: 'ケンジ',
-    other_name: 'あなた',
+    other_name: '',
     language: 'ja',
     gender: 'male',
     backchannel: 'mid',
@@ -47,7 +47,7 @@ const PRESETS = {
   },
   'haru-en': {
     name: 'Haru',
-    other_name: 'You',
+    other_name: '',
     language: 'en',
     gender: 'female',
     backchannel: 'mid',
@@ -354,7 +354,7 @@ function formatClock(sec) {
   return `${String(m).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
 }
 
-// ---- Low-latency Native-Rate AudioWorklet Mic Recorder (with ScriptProcessor Watchdog) ----
+// ---- Low-latency Native-Rate AudioWorklet Mic Recorder (with Speech Leveler & Watchdog) ----
 
 class MicStream {
   constructor(targetRate, opts = {}) {
@@ -364,6 +364,8 @@ class MicStream {
     this.emitSize = o.emitSize || 0;
     this.sampleRate = 24000;
     this.deviceId = o.deviceId || '';
+    this.envMode = o.envMode || 'speaker'; // 'speaker' (AEC+NS+AGC) or 'headset' (raw high-fidelity)
+    this.enableLeveler = o.enableLeveler !== false;
     this.ctx = o.ctx || null;
     this.ownsCtx = !this.ctx;
     this.stream = null;
@@ -379,16 +381,20 @@ class MicStream {
     this.bufferedSamples = 0;
     this.onChunk = null;
     this.latestPeak = 0;
+    this.latestDbfs = -90;
+    this.levelerGain = 1.0;
+    this.levelerEnv = 0.0;
     this.txChunks = 0;
     this.lastLoudTime = 0;
     this.hasHeardSignal = false;
   }
 
   async start() {
+    const rawMode = this.envMode === 'headset';
     const audioConstraints = {
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
+      echoCancellation: !rawMode,
+      noiseSuppression: !rawMode,
+      autoGainControl: !rawMode,
       channelCount: 1,
     };
     if (this.deviceId) {
@@ -450,13 +456,51 @@ class MicStream {
     }, 1200);
   }
 
+  #applySpeechLeveler(input) {
+    if (!this.enableLeveler || this.muted) return input;
+    const n = input.length;
+    const out = new Float32Array(n);
+    const targetRms = 0.14;   // ~ -17 dBFS (matches Haru's clean training distribution)
+    const noiseFloor = 0.006; // ~ -44 dBFS (never boost room silence)
+    const maxGain = 5.0;      // up to +14 dB gentle boost for quiet mics
+    let env = this.levelerEnv;
+    let gain = this.levelerGain;
+    for (let i = 0; i < n; i++) {
+      const x = input[i];
+      const ax = x < 0 ? -x : x;
+      env += (ax > env ? 0.008 : 0.0004) * (ax - env);
+      if (env > noiseFloor) {
+        const desired = Math.min(maxGain, Math.max(1.0, targetRms / Math.max(env, 1e-4)));
+        gain += (desired > gain ? 0.0015 : 0.015) * (desired - gain);
+      } else {
+        // Slowly relax toward 1.0 during extended silence so background noise never pumps up
+        gain += 0.00008 * (1.0 - gain);
+      }
+      let y = x * gain;
+      const ay = y < 0 ? -y : y;
+      if (ay > 0.85) {
+        const s = 0.85 + 0.15 * Math.tanh((ay - 0.85) / 0.15);
+        y = y < 0 ? -s : s;
+      }
+      out[i] = y;
+    }
+    this.levelerEnv = env;
+    this.levelerGain = gain;
+    return out;
+  }
+
   #handleRawBlock(raw) {
     if (!this.ctx || !raw || raw.length === 0) return;
-    const samples = (this.targetRate === 0 || this.ctx.sampleRate === this.targetRate)
+    const resampled = (this.targetRate === 0 || this.ctx.sampleRate === this.targetRate)
       ? raw
       : resampleLinear(raw, this.ctx.sampleRate, this.targetRate);
-    const block = this.muted ? new Float32Array(samples.length) : samples;
+    const block = this.muted ? new Float32Array(resampled.length) : this.#applySpeechLeveler(resampled);
     const peak = this.muted ? 0 : chunkPeak(block);
+    let sq = 0;
+    for (let i = 0; i < block.length; i++) sq += block[i] * block[i];
+    const rms = Math.sqrt(sq / Math.max(1, block.length));
+    const db = 20 * Math.log10(Math.max(rms, 1e-5));
+    this.latestDbfs = this.muted ? -90 : (this.latestDbfs * 0.65 + db * 0.35);
     this.latestPeak = this.muted ? 0 : Math.max(this.latestPeak * 0.7, peak);
     if (peak > 0.004) {
       this.lastLoudTime = nowSec();
@@ -526,6 +570,9 @@ class HaruDialogueSession {
     this.playCtx = null;
     this.ownsCtx = false;
     this.playNode = null;
+    this.playDest = null;
+    this.playAudioEl = null;
+    this.useAudioEl = false;
     this.analyser = null;
     this.rate = 24000;
     this.inputRate = 24000;
@@ -546,8 +593,9 @@ class HaruDialogueSession {
     this.latestModelPeak = 0;
   }
 
-  async open(options, sharedCtx = null) {
+  async open(options, sharedCtx = null, { useAudioEl = false } = {}) {
     this.inputRate = options.sample_rate || 24000;
+    this.useAudioEl = Boolean(useAudioEl);
     this.playCtx = sharedCtx || new AudioContext();
     this.ownsCtx = !sharedCtx;
     if (this.playCtx.state === 'suspended') {
@@ -575,7 +623,22 @@ class HaruDialogueSession {
     this.analyser = this.playCtx.createAnalyser();
     this.analyser.fftSize = 2048;
     this.playNode.connect(this.analyser);
-    this.analyser.connect(this.playCtx.destination);
+    // Route speaker playback through an <audio> element via MediaStreamAudioDestinationNode
+    // so Chrome's WebRTC AEC sees Haru's voice as the echo-cancellation reference!
+    if (this.useAudioEl && typeof this.playCtx.createMediaStreamDestination === 'function') {
+      this.playDest = this.playCtx.createMediaStreamDestination();
+      this.analyser.connect(this.playDest);
+      const el = new Audio();
+      el.autoplay = true;
+      el.playsInline = true;
+      el.srcObject = this.playDest.stream;
+      this.playAudioEl = el;
+      el.play().catch(() => {
+        try { this.analyser?.connect(this.playCtx.destination); } catch {}
+      });
+    } else {
+      this.analyser.connect(this.playCtx.destination);
+    }
 
     const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${scheme}//${location.host}/v1/dialogue`);
@@ -683,6 +746,15 @@ class HaruDialogueSession {
     this.ws = null;
     try { this.playNode?.disconnect(); } catch {}
     this.playNode = null;
+    try { this.playDest?.disconnect(); } catch {}
+    this.playDest = null;
+    if (this.playAudioEl) {
+      try {
+        this.playAudioEl.pause();
+        this.playAudioEl.srcObject = null;
+      } catch {}
+      this.playAudioEl = null;
+    }
     try { this.analyser?.disconnect(); } catch {}
     this.analyser = null;
     if (this.ownsCtx && this.playCtx) {
@@ -738,7 +810,9 @@ const PREF_IDS = [
   'opt-guidance',
   'opt-eop-bias',
   'opt-temperature',
+  'opt-top-p',
   'opt-max-seconds',
+  'audio-env-mode',
   'mic-device-select',
   'voice-select',
 ];
@@ -748,6 +822,7 @@ function savePrefs() {
     const data = {
       activePreset: state.activePreset,
       'opt-speak-first': $('opt-speak-first').checked,
+      'opt-mic-leveler': $('opt-mic-leveler').checked,
     };
     for (const id of PREF_IDS) {
       const el = $(id);
@@ -785,9 +860,16 @@ function loadPrefs() {
     if (typeof data['opt-speak-first'] === 'boolean') {
       $('opt-speak-first').checked = data['opt-speak-first'];
     }
-    $('val-guidance').textContent = parseFloat($('opt-guidance').value).toFixed(1);
+    if (typeof data['opt-mic-leveler'] === 'boolean') {
+      $('opt-mic-leveler').checked = data['opt-mic-leveler'];
+    }
+    // Clamp guidance to valid model range [1.0, 2.0]
+    const g = Math.min(2.0, Math.max(1.0, parseFloat($('opt-guidance').value) || 1.5));
+    $('opt-guidance').value = String(g);
+    $('val-guidance').textContent = g.toFixed(1);
     $('val-eop-bias').textContent = parseFloat($('opt-eop-bias').value).toFixed(1);
     $('val-temperature').textContent = parseFloat($('opt-temperature').value).toFixed(2);
+    $('val-top-p').textContent = parseFloat($('opt-top-p').value).toFixed(2);
   } catch {}
 }
 
@@ -848,6 +930,8 @@ async function toggleMicTest() {
   const mic = new MicStream(24000, {
     ctx,
     deviceId: $('mic-device-select').value,
+    envMode: $('audio-env-mode').value,
+    enableLeveler: $('opt-mic-leveler').checked,
     emitSize: 1600,
   });
   mic.ownsCtx = true;
@@ -882,6 +966,7 @@ function updateIoHealth() {
   const rxFrames = s ? (s.answered || 0) : 0;
   $('tx-frames').textContent = String(txFrames);
   $('rx-frames').textContent = String(rxFrames);
+  $('mic-db').textContent = m && !m.muted ? `${Math.round(m.latestDbfs)}` : '--';
   $('play-buf-ms').textContent = s && s.hasBufferReport ? String(Math.round(s.bufferedMs)) : '--';
   $('tx-dot').classList.toggle('active', Boolean(s && now - s.lastTxTime < 0.45));
   $('rx-dot').classList.toggle('active', Boolean(s && now - s.lastRxTime < 0.45));
@@ -944,9 +1029,10 @@ function gatherOptions() {
     relationship: $('card-relationship').value.trim(),
     situation: $('card-situation').value.trim(),
     speak_first: $('opt-speak-first').checked,
-    guidance_scale: parseFloat($('opt-guidance').value),
+    guidance_scale: Math.min(2.0, Math.max(1.0, parseFloat($('opt-guidance').value) || 1.5)),
     eop_bias: parseFloat($('opt-eop-bias').value),
     temperature: parseFloat($('opt-temperature').value),
+    top_p: parseFloat($('opt-top-p').value),
     max_seconds: parseInt($('opt-max-seconds').value, 10) || 600,
     sample_rate: state.heldModel?.model?.sample_rate || 24000,
   };
@@ -1123,9 +1209,12 @@ async function startCall(preCreatedCtx = null) {
   document.title = `通話準備中 · ${opts.name || 'Haru'}`;
 
   // Stream raw native AudioContext sampleRate (e.g. 48kHz / 44.1kHz) so speech.cpp's KaiserBest ResampleStream resamples with zero aliasing!
+  const envMode = $('audio-env-mode').value;
   const mic = new MicStream(0, {
     ctx: audioCtx,
     deviceId: $('mic-device-select').value,
+    envMode,
+    enableLeveler: $('opt-mic-leveler').checked,
   });
   const session = new HaruDialogueSession({
     onModelFrame: (samples, pageTime, text, peak) => {
@@ -1181,7 +1270,7 @@ async function startCall(preCreatedCtx = null) {
   state.recUserRate = opts.sample_rate;
   $('call-status-text').textContent = 'Haru と接続中…';
   try {
-    await session.open(opts, audioCtx);
+    await session.open(opts, audioCtx, { useAudioEl: envMode === 'speaker' });
   } catch (reason) {
     state.starting = false;
     await mic.stop().catch(() => {});
@@ -1421,7 +1510,11 @@ function startRenderLoop() {
       if (fill) fill.style.width = `${pct}%`;
       if (state.micTest.mic.hasHeardSignal) {
         const status = $('mic-test-status');
-        if (status) status.textContent = 'マイク入力 OK! このまま通話をはじめられるよ';
+        const db = Math.round(state.micTest.mic.latestDbfs);
+        if (status) {
+          const quality = db >= -30 ? 'ちょうどいい音量だよ！' : '少し小さめ（自動補正で持ち上げ中）';
+          status.textContent = `入力 ${db} dBFS · ${quality}`;
+        }
       }
     }
 
@@ -1468,6 +1561,12 @@ function init() {
   installClosedByFallback();
   applyPreset('haru-ja', false);
   loadPrefs();
+  {
+    const isHeadset = $('audio-env-mode').value === 'headset';
+    $('headphone-tip').textContent = isHeadset
+      ? '🎧 ヘッドホン高精細モード（生音声・エコー除去OFF）'
+      : '🔊 スピーカーモード（Chrome エコー除去強化中）';
+  }
 
   document.querySelectorAll('[data-preset]').forEach((btn) => {
     btn.addEventListener('click', () => applyPreset(btn.dataset.preset, true));
@@ -1506,6 +1605,24 @@ function init() {
     });
   }
   $('opt-speak-first').addEventListener('change', savePrefs);
+  $('opt-mic-leveler').addEventListener('change', async () => {
+    savePrefs();
+    if (state.micTest.active) {
+      await stopMicTest();
+      await toggleMicTest();
+    }
+  });
+  $('audio-env-mode').addEventListener('change', async () => {
+    savePrefs();
+    const isHeadset = $('audio-env-mode').value === 'headset';
+    $('headphone-tip').textContent = isHeadset
+      ? '🎧 ヘッドホン高精細モード（生音声・エコー除去OFF）'
+      : '🔊 スピーカーモード（Chrome エコー除去強化中）';
+    if (state.micTest.active) {
+      await stopMicTest();
+      await toggleMicTest();
+    }
+  });
 
   $('mute-btn').addEventListener('click', () => {
     if (!state.mic) return;
@@ -1535,6 +1652,7 @@ function init() {
   bindRange('opt-guidance', 'val-guidance', 1);
   bindRange('opt-eop-bias', 'val-eop-bias', 1);
   bindRange('opt-temperature', 'val-temperature', 2);
+  bindRange('opt-top-p', 'val-top-p', 2);
 
   // Settings modal
   const settingsDialog = $('settings-dialog');

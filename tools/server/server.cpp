@@ -1,6 +1,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -121,6 +124,68 @@ public:
         http.Post("/v1/audio/enhancements", [this](const httplib::Request & req, httplib::Response & res) {
             if (auto served = held(SPEECH_TASK_ENHANCEMENT, req, res)) answer_enhancement(std::move(served), req, res);
         });
+        http.Get("/v1/haru/stats", [](const httplib::Request &, httplib::Response & res) {
+            char buf[1024];
+            const size_t n = speech_haru_stats_json(buf, sizeof buf);
+            res.set_header("Cache-Control", "no-store");
+            res.set_content(std::string(buf, n), "application/json");
+        });
+        http.Post("/v1/haru/mode", [](const httplib::Request & req, httplib::Response & res) {
+            std::string mode;
+            try {
+                const JsonValue body = parse_json(req.body);
+                const JsonValue * m = body.member("mode");
+                if (body.kind != JsonValue::Kind::Object || !m || m->kind != JsonValue::Kind::String) throw std::invalid_argument("");
+                mode = m->text;
+            } catch (const std::invalid_argument &) {
+                send_error(res, {400, "Send {\"mode\": \"turbo\"|\"balanced\"|\"exact\"}.", "mode", "invalid_value"});
+                return;
+            }
+            if (!speech_haru_set_mode(mode.c_str())) {
+                send_error(res, {409, "Cannot switch Haru-Strata mode to " + json_string(mode) + " (streaming arena inactive or unsupported).", "mode", "invalid_value"});
+                return;
+            }
+            char buf[1024];
+            const size_t n = speech_haru_stats_json(buf, sizeof buf);
+            res.set_content(std::string(buf, n), "application/json");
+        });
+        if (const char * web_dir = std::getenv("HARU_WEB_DIR"); web_dir && *web_dir) {
+            const std::filesystem::path root = std::filesystem::weakly_canonical(web_dir);
+            const auto serve_static = [root](const std::string & rel, httplib::Response & res) {
+                if (rel.find("..") != std::string::npos || rel.find('/') != std::string::npos || rel.find('\\') != std::string::npos) {
+                    res.status = 400;
+                    return;
+                }
+                const std::filesystem::path p = root / rel;
+                std::ifstream in(p, std::ios::binary);
+                if (!in) {
+                    send_error(res, {404, "Haru web asset not found: " + rel, "", ""});
+                    return;
+                }
+                std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                const std::string ext = p.extension().string();
+                const char * ct = "application/octet-stream";
+                if (ext == ".html") ct = "text/html; charset=utf-8";
+                else if (ext == ".css") ct = "text/css; charset=utf-8";
+                else if (ext == ".js") ct = "text/javascript; charset=utf-8";
+                else if (ext == ".svg") ct = "image/svg+xml";
+                else if (ext == ".json") ct = "application/json";
+                else if (ext == ".png") ct = "image/png";
+                res.set_header("X-Content-Type-Options", "nosniff");
+                res.set_header("Cache-Control", "no-store, no-cache, must-revalidate");
+                res.set_header("Pragma", "no-cache");
+                res.set_content(std::move(body), ct);
+            };
+            http.Get("/haru", [](const httplib::Request &, httplib::Response & res) {
+                res.set_redirect("/haru/", 302);
+            });
+            http.Get("/haru/", [serve_static](const httplib::Request &, httplib::Response & res) {
+                serve_static("index.html", res);
+            });
+            http.Get("/haru/([A-Za-z0-9_.-]+)", [serve_static](const httplib::Request & req, httplib::Response & res) {
+                serve_static(req.matches[1], res);
+            });
+        }
     }
 
 private:

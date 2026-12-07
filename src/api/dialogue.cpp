@@ -1,4 +1,5 @@
 #include <cmath>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -9,6 +10,7 @@
 
 #include "api.h"
 #include "error.h"
+#include "expert-stream.h"
 #include "resample.h"
 #include "speech.h"
 
@@ -127,6 +129,29 @@ speech_status speech_dialogue_end(speech_dialogue * dialogue) {
         dialogue->ended = true;
         return status;
     });
+}
+
+size_t speech_haru_stats_json(char * buf, size_t cap) {
+    if (!buf || cap == 0) return 0;
+    const auto s = ExpertStreamArena::global_snapshot();
+    const int n = std::snprintf(
+        buf, cap,
+        "{\"active\":%s,\"turbo_capable\":%s,\"mode\":\"%s\",\"frame\":%llu,"
+        "\"total_ms\":%.2f,\"gpu_ms\":%.2f,\"io_ms\":%.2f,"
+        "\"hit_pct\":%.2f,\"weight_cov_pct\":%.2f,\"hits\":%d,\"misses\":%d,"
+        "\"resident_slots\":%d,\"usable_slots\":%d,\"total_experts\":%d,"
+        "\"arena_gb\":%.2f,\"bg_ssd_mb\":%.2f}",
+        s.active ? "true" : "false", s.turbo_capable ? "true" : "false", s.mode.c_str(),
+        (unsigned long long) s.frame, s.total_ms, s.gpu_ms, s.io_ms,
+        s.hit_pct, s.weight_cov_pct, s.hits, s.misses,
+        s.resident_slots, s.usable_slots, s.total_experts,
+        s.arena_gb, s.bg_ssd_mb);
+    return n > 0 ? (size_t) std::min<int>(n, (int) cap - 1) : 0;
+}
+
+int speech_haru_set_mode(const char * mode) {
+    if (!mode || !*mode) return 0;
+    return ExpertStreamArena::set_global_mode(mode) ? 1 : 0;
 }
 
 }  // extern "C"

@@ -1559,6 +1559,12 @@ SPEECH_API size_t speech_result_language_count(const speech_result * result);
  */
 SPEECH_API const char * speech_result_language(const speech_result * result, size_t index);
 
+/** Writes a JSON snapshot of Haru-Strata expert streaming live stats into `buf` (returns bytes written). */
+SPEECH_API size_t speech_haru_stats_json(char * buf, size_t cap);
+
+/** Switches Haru-Strata runtime mode ("turbo", "balanced", "exact"); returns 1 on success, 0 otherwise. */
+SPEECH_API int speech_haru_set_mode(const char * mode);
+
 #ifdef __cplusplus
 }
 #endif

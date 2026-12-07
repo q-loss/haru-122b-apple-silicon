@@ -7,6 +7,7 @@
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "expert-stream.h"
 #include "graph.h"
 #include "keys-values.h"
 #include "model-file.h"
@@ -38,10 +39,13 @@ public:
      * the rest computing on `backend`.
      */
     Qwen35Decoder(const ModelFile & m, const std::string & prefix, ggml_backend_t backend, int first = 0, int last = -1,
-                  ggml_backend_t cpu = nullptr);
+                  ggml_backend_t cpu = nullptr, ExpertStreamArena * stream = nullptr);
     ~Qwen35Decoder();
     Qwen35Decoder(const Qwen35Decoder &) = delete;
     Qwen35Decoder & operator=(const Qwen35Decoder &) = delete;
+
+    bool streaming() const { return stream_ != nullptr; }
+    bool turbo_active() const { return stream_ && stream_->turbo_active(); }
 
     int hidden() const { return h_; }
     /** The layers of the model, whichever this one runs. */
@@ -85,6 +89,14 @@ public:
      */
     ggml_tensor * build_rows(Graph & g, ggml_tensor * x, std::vector<std::vector<ggml_tensor *>> * kept = nullptr);
 
+    /** Builds all layers in ONE single Metal graph using GPU-side smap lookup into ExpertStreamArena. */
+    ggml_tensor * build_turbo_rows(Graph & g, ggml_tensor * x, std::vector<ggml_tensor *> * chosen_out,
+                                   std::vector<ggml_tensor *> * weights_out);
+
+    /** Reads back chosen expert IDs and router weights after compute() of a build_turbo_rows() graph and kicks off heals. */
+    void finish_turbo_step(const std::vector<ggml_tensor *> & chosen_out, const std::vector<ggml_tensor *> & weights_out,
+                           double gpu_ms);
+
     /** Counts `n` rows run by a caller's graph of build_rows(). */
     void advance(int64_t n);
 
@@ -104,6 +116,7 @@ public:
 
 private:
     struct States;
+    struct StreamScratch;
 
     ggml_tensor * attention_mixer(Graph & g, int l, ggml_tensor * x, int64_t first, ggml_tensor * pos, ggml_tensor * mask);
     ggml_tensor * delta_mixer(Graph & g, int l, ggml_tensor * x);
@@ -112,9 +125,13 @@ private:
     ggml_tensor * dense(Graph & g, int l, ggml_tensor * x);
     /** Throws an Error of the device where the model's device holds experts of a type it cannot multiply by. */
     void refuse_unsupported_experts() const;
+    /** Strata-style streaming decode (n == 1) and expert-centric streaming prefill (n > 1). */
+    std::vector<float> run_streaming_decode(const std::vector<float> & input, Qwen35Stages * stages);
+    std::vector<float> run_streaming_prefill(const std::vector<float> & input, int64_t n, Qwen35Stages * stages);
 
     ggml_backend_t backend_;
     const ModelFile & m_;
+    ExpertStreamArena * stream_ = nullptr;
     ggml_gallocr_t allocr_ = nullptr;
     /** The scheduler of the layers' graphs over `backend` and the CPU, where the CPU holds some of their tensors. */
     ggml_backend_sched_t sched_ = nullptr;
@@ -134,6 +151,7 @@ private:
     float eps_ = 0, rope_theta_ = 0;
     std::unique_ptr<KeysValues> keys_values_;
     std::unique_ptr<States> states_;
+    std::unique_ptr<StreamScratch> scratch_;
     /**
      * The copy keep_states() makes of states_, allocated with them so that the model holds its memory from its load on,
      * and the rows run when it was made.

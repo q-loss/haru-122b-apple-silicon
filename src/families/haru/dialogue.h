@@ -107,7 +107,7 @@ public:
      * A conversation of the model file `m`, which outlives it, its tensors on `backend`; where the CPU holds the experts
      * of some layers, `cpu` is the CPU's backend, which outlives it and computes them.
      */
-    Dialogue(const ModelFile & m, ggml_backend_t backend, ggml_backend_t cpu = nullptr);
+    Dialogue(const ModelFile & m, ggml_backend_t backend, ggml_backend_t cpu = nullptr, ExpertStreamArena * stream = nullptr);
     ~Dialogue();
     Dialogue(const Dialogue &) = delete;
     Dialogue & operator=(const Dialogue &) = delete;
@@ -172,6 +172,12 @@ private:
     int32_t token_ = 0;
     std::vector<float> latent_last_;
     DialogueTimes times_;
+    // Exact prompt KV + DeltaNet cache for instant repeat calls with the same character card
+    std::vector<int32_t> cached_card_;
+    bool cached_speak_first_ = false;
+    int64_t cached_prompt_rows_ = 0;
+    int64_t cached_capacity_ = 0;
+    std::vector<float> cached_last_hidden_;
 };
 
 }  // namespace haru

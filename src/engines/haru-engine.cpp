@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -10,6 +11,7 @@
 #include "engine.h"
 #include "error.h"
 #include "expert-placement.h"
+#include "expert-stream.h"
 #include "haru/dialogue.h"
 #include "haru/layout.h"
 #include "haru/voice-file.h"
@@ -43,15 +45,29 @@ double seconds_of(const ModelFile & m, int64_t frames) {
     return (double) frames * m.size("haru.frame_samples") / m.size("speech.sample_rate");
 }
 
+/** Recycles one idle haru::Dialogue across calls so identical character cards rewind KV/DeltaNet in <1ms. */
+struct DialoguePool {
+    std::mutex mu;
+    std::unique_ptr<haru::Dialogue> idle;
+};
+
 /** Passes each frame of a conversation to the sink: the first when it starts, then one for each whole frame it hears. */
 class Stream : public DialogueStream {
 public:
-    Stream(std::unique_ptr<haru::Dialogue> dialogue, uint64_t seed, DialogueSink sink)
-        : dialogue_(std::move(dialogue)), random_(seed), sink_(std::move(sink)) {}
+    Stream(std::unique_ptr<haru::Dialogue> dialogue, std::shared_ptr<DialoguePool> pool, uint64_t seed, DialogueSink sink)
+        : dialogue_(std::move(dialogue)), pool_(std::move(pool)), random_(seed), sink_(std::move(sink)) {}
+
+    ~Stream() override {
+        if (started_ && dialogue_ && pool_) {
+            std::lock_guard<std::mutex> lk(pool_->mu);
+            if (!pool_->idle) pool_->idle = std::move(dialogue_);
+        }
+    }
 
     /** Runs the prompt and passes the first frame; the C API learns from its sink whether the caller stopped there. */
     void start(const std::vector<int32_t> & card, const haru::Voice * voice, const haru::DialogueSettings & s) {
         const haru::DialogueFrame f = dialogue_->start(card, voice ? voice->means : std::vector<float>(), voice ? voice->quietest : -1, s, random_);
+        started_ = true;
         sink_(f.audio.data(), f.audio.size(), f.text);
     }
 
@@ -75,6 +91,8 @@ public:
 
 private:
     std::unique_ptr<haru::Dialogue> dialogue_;
+    std::shared_ptr<DialoguePool> pool_;
+    bool started_ = false;
     haru::SeededRandomness random_;
     DialogueSink sink_;
     /** The audio heard short of a whole frame. */
@@ -87,10 +105,23 @@ bool has_experts(const ModelFile & m) { return m.u32("haru.text.num_experts") > 
 class HaruEngine : public Engine {
 public:
     HaruEngine(const std::string & path, ggml_backend_t backend, int threads)
-        : placement_(place_experts(path, backend, threads)), model_(std::make_unique<ModelFile>(path, haru::model_layout, [&](const std::string & name) {
-              return placement_ ? placement_->place(name, backend) : backend;
-          })),
-          backend_(backend), codec_(*model_, backend) {}
+        : backend_(backend) {
+        const ModelFile meta(path, haru::model_layout);
+        const uint64_t work = haru::working_bytes(meta);
+        if (ExpertStreamArena::wanted(meta, work, backend)) {
+            model_ = std::make_unique<ModelFile>(path, haru::model_layout, [&](const std::string & name) {
+                return is_routed_experts(name) ? nullptr : backend;
+            });
+            stream_ = std::make_unique<ExpertStreamArena>(*model_, "haru.text.", backend, work,
+                                                          ExpertStreamArena::config_from_env());
+        } else {
+            placement_ = place_experts(path, backend, threads);
+            model_ = std::make_unique<ModelFile>(path, haru::model_layout, [&](const std::string & name) {
+                return placement_ ? placement_->place(name, backend) : backend;
+            });
+        }
+        codec_ = std::make_unique<haru::Codec>(*model_, backend);
+    }
 
     bool computes_on_cpu() const override { return placement_ && placement_->cpu() != nullptr; }
 
@@ -114,7 +145,14 @@ public:
         for (const auto & [option, field] : kCardFields) {
             if (values.has(option) && !values.string(option).empty()) fields[field] = values.string(option);
         }
-        auto dialogue = std::make_unique<haru::Dialogue>(m, backend_, cpu());
+        std::unique_ptr<haru::Dialogue> dialogue;
+        if (pool_) {
+            std::lock_guard<std::mutex> lk(pool_->mu);
+            dialogue = std::move(pool_->idle);
+        }
+        if (!dialogue) {
+            dialogue = std::make_unique<haru::Dialogue>(m, backend_, cpu(), stream_.get());
+        }
         std::vector<int32_t> card;
         if (!fields.empty()) {
             const std::string & tag = values.string(SPEECH_OPT_LANGUAGE);
@@ -129,7 +167,7 @@ public:
             card = haru::card_ids(m, dialogue->tokenizer(), dialogue->added(), haru::render_card(m, code, fields));
         }
         const haru::Voice * voice = values.has(SPEECH_OPT_VOICE) ? &voices_.at(values.string(SPEECH_OPT_VOICE)) : nullptr;
-        auto stream = std::make_unique<Stream>(std::move(dialogue), (uint64_t) values.integer(SPEECH_OPT_SEED), std::move(sink));
+        auto stream = std::make_unique<Stream>(std::move(dialogue), pool_, (uint64_t) values.integer(SPEECH_OPT_SEED), std::move(sink));
         try {
             stream->start(card, voice, s);
         } catch (const Error & e) {
@@ -145,13 +183,13 @@ public:
     }
 
     std::string add_voice(const std::string & name, const std::string & path) override {
-        voices_.emplace(name, haru::load_voice(*model_, codec_, backend_, path));
+        voices_.emplace(name, haru::load_voice(*model_, *codec_, backend_, path));
         return "";
     }
 
     void warm_up() override {
         // The first conversation compiles the GPU kernels: its prompt and a frame of silence run through every graph.
-        haru::Dialogue dialogue(*model_, backend_, cpu());
+        haru::Dialogue dialogue(*model_, backend_, cpu(), stream_.get());
         haru::DialogueSettings s = haru::file_dialogue_settings(*model_);
         s.max_frames = 2;
         haru::SeededRandomness random(0);
@@ -175,10 +213,13 @@ private:
 
     std::unique_ptr<ExpertPlacement> placement_;
     std::unique_ptr<ModelFile> model_;
+    std::unique_ptr<ExpertStreamArena> stream_;
     ggml_backend_t backend_;
     /** The codec the voices are encoded with, apart from any conversation's. */
-    haru::Codec codec_;
+    std::unique_ptr<haru::Codec> codec_;
     std::map<std::string, haru::Voice> voices_;
+    // Declared LAST so recycled Dialogue (which references model_/stream_) is destroyed BEFORE them!
+    std::shared_ptr<DialoguePool> pool_ = std::make_shared<DialoguePool>();
 };
 
 }  // namespace

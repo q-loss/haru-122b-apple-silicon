@@ -1,9 +1,14 @@
 build*/
 /models/
+.cache/
 reference/*/out/
 .venv/
 __pycache__/
 *.gguf
 *.safetensors
 *.wav
+*.hprf
+*.experts
+*.experts.*
+*.denseq
 .DS_Store

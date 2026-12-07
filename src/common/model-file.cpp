@@ -4,6 +4,7 @@
 #include <cctype>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -200,6 +201,54 @@ void ModelFile::open(const Layout & layout) {
         layout.upgrade(*this);
     }
     check_tensors(layout);
+    try_open_denseq();
+}
+
+void ModelFile::try_open_denseq() {
+    const char * env = std::getenv("HARU_DENSE_QUANT");
+    if (env && *env && std::atoi(env) == 0) return;
+
+    const std::string dp = path_ + ".denseq";
+    std::error_code ec;
+    if (!std::filesystem::exists(dp, ec)) return;
+    const uint64_t src_sz = std::filesystem::file_size(path_, ec);
+    if (ec) return;
+
+    std::unique_ptr<FILE, decltype(&std::fclose)> f(ggml_fopen(dp.c_str(), "rb"), &std::fclose);
+    if (!f) return;
+
+    char magic[4] = {};
+    uint32_t ver = 0, cnt = 0;
+    uint64_t expected_sz = 0;
+    if (std::fread(magic, 1, 4, f.get()) != 4 || std::memcmp(magic, "HRDQ", 4) != 0 ||
+        std::fread(&ver, 4, 1, f.get()) != 1 || ver != 1 ||
+        std::fread(&expected_sz, 8, 1, f.get()) != 1 || expected_sz != src_sz ||
+        std::fread(&cnt, 4, 1, f.get()) != 1) {
+        log_message(LogLevel::Warn, "Haru-DenseQ: ignoring incompatible sidecar " + dp + "\n");
+        return;
+    }
+
+    std::unordered_map<std::string, DenseQEntry> map;
+    map.reserve(cnt);
+    for (uint32_t i = 0; i < cnt; ++i) {
+        uint32_t nlen = 0, dt = 0;
+        if (std::fread(&nlen, 4, 1, f.get()) != 1 || nlen == 0 || nlen > 512) return;
+        std::string name(nlen, '\0');
+        DenseQEntry e;
+        if (std::fread(name.data(), 1, nlen, f.get()) != nlen ||
+            std::fread(&dt, 4, 1, f.get()) != 1 ||
+            std::fread(e.ne, sizeof(int64_t), 4, f.get()) != 4 ||
+            std::fread(&e.off, 8, 1, f.get()) != 1 ||
+            std::fread(&e.bytes, 8, 1, f.get()) != 1) {
+            return;
+        }
+        e.type = (ggml_type) dt;
+        const ggml_tensor * orig = ggml_get_tensor(ctx_.get(), name.c_str());
+        if (!orig || !std::equal(e.ne, e.ne + 4, orig->ne)) return;
+        map.emplace(std::move(name), e);
+    }
+    denseq_path_ = dp;
+    denseq_ = std::move(map);
 }
 
 void ModelFile::check_tensors(const Layout & layout) const {
@@ -250,7 +299,14 @@ void ModelFile::allocate(const std::function<ggml_backend_t(const std::string & 
             if (!kept_.back()) throw Error(Fault::OutOfMemory, "cannot create a ggml context for the tensors of " + path_);
             backends.push_back(backend);
         }
-        ggml_tensor * t = ggml_dup_tensor(kept_[at].get(), ggml_get_tensor(ctx_.get(), name));
+        ggml_tensor * orig = ggml_get_tensor(ctx_.get(), name);
+        ggml_tensor * t = nullptr;
+        const auto dq = denseq_.find(name);
+        if (dq != denseq_.end()) {
+            t = ggml_new_tensor(kept_[at].get(), dq->second.type, ggml_n_dims(orig), orig->ne);
+        } else {
+            t = ggml_dup_tensor(kept_[at].get(), orig);
+        }
         ggml_set_name(t, name);
         by_name_.emplace(name, t);
     }
@@ -264,23 +320,44 @@ void ModelFile::allocate(const std::function<ggml_backend_t(const std::string & 
 void ModelFile::load() {
     std::unique_ptr<FILE, decltype(&std::fclose)> f(ggml_fopen(path_.c_str(), "rb"), &std::fclose);
     if (!f) throw Error(Fault::Io, "cannot open " + path_);
+    std::unique_ptr<FILE, decltype(&std::fclose)> df(
+        denseq_path_.empty() ? nullptr : ggml_fopen(denseq_path_.c_str(), "rb"), &std::fclose);
     const uint64_t data_offset = gguf_get_data_offset(gguf_.get());
     std::vector<uint8_t> piece;
+    size_t dq_count = 0;
+    uint64_t dq_orig_bytes = 0, dq_quant_bytes = 0;
     for (int64_t i = 0; i < gguf_get_n_tensors(gguf_.get()); i++) {
         const char * name = gguf_get_tensor_name(gguf_.get(), i);
         const auto it = by_name_.find(name);
         if (it == by_name_.end()) continue;
         ggml_tensor * t = it->second;
         const size_t size = ggml_nbytes(t);
-        bool read = seek_file(f.get(), data_offset + gguf_get_tensor_offset(gguf_.get(), i));
+        FILE * src_f = f.get();
+        uint64_t file_off = data_offset + gguf_get_tensor_offset(gguf_.get(), i);
+        const auto dq = denseq_.find(name);
+        if (df && dq != denseq_.end()) {
+            src_f = df.get();
+            file_off = dq->second.off;
+            dq_count++;
+            dq_orig_bytes += (uint64_t) ggml_nbytes(ggml_get_tensor(ctx_.get(), name));
+            dq_quant_bytes += (uint64_t) size;
+        }
+        bool read = seek_file(src_f, file_off);
         for (size_t done = 0; read && done < size;) {
             const size_t n = std::min(kReadPiece, size - done);
             piece.resize(std::max(piece.size(), n));
-            read = std::fread(piece.data(), 1, n, f.get()) == n;
+            read = std::fread(piece.data(), 1, n, src_f) == n;
             if (read) ggml_backend_tensor_set(t, piece.data(), done, n);
             done += n;
         }
         if (!read) throw file_error(std::string("cannot read the tensor ") + name + " of " + path_ + "; the file is shorter than its header says");
+    }
+    if (dq_count > 0) {
+        log_message(LogLevel::Info, "Haru-DenseQ: loaded " + std::to_string(dq_count) + " quantized dense tensors (" +
+                                        std::to_string((double) dq_quant_bytes / (double) (1ULL << 30)).substr(0, 4) +
+                                        " GiB vs " +
+                                        std::to_string((double) dq_orig_bytes / (double) (1ULL << 30)).substr(0, 5) +
+                                        " GiB BF16)\n");
     }
 }
 
@@ -302,6 +379,14 @@ ggml_tensor * ModelFile::tensor(const std::string & name) const {
     const auto it = by_name_.find(name);
     if (it == by_name_.end()) throw std::logic_error("the tensor " + name + " of " + path_ + " is not loaded");
     return it->second;
+}
+
+std::pair<uint64_t, uint64_t> ModelFile::tensor_file_range(const std::string & name) const {
+    const int64_t idx = gguf_find_tensor(gguf_.get(), name.c_str());
+    if (idx < 0) throw std::logic_error("the tensor " + name + " is not in " + path_);
+    const uint64_t off = (uint64_t) gguf_get_data_offset(gguf_.get()) + (uint64_t) gguf_get_tensor_offset(gguf_.get(), idx);
+    const uint64_t sz  = (uint64_t) gguf_get_tensor_size(gguf_.get(), idx);
+    return {off, sz};
 }
 
 bool ModelFile::has(const std::string & key) const {

@@ -1,9 +1,11 @@
 #include "dialogue.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -29,6 +31,7 @@ std::string error_event(const ApiError & e) {
 /** What the frame callback needs: the socket, and the frames held back until the client is told the conversation started. */
 struct Talking {
     httplib::ws::WebSocket & ws;
+    std::shared_ptr<std::atomic<bool>> cancelled;
     bool started = false;
     /** The frames passed before "started" went out, the one the prompt gives, with their text. */
     std::vector<std::pair<std::vector<int16_t>, std::string>> early;
@@ -38,12 +41,20 @@ struct Talking {
 };
 
 void send_frame(Talking & t, const std::vector<int16_t> & pcm, const std::string & text) {
+    if (t.cancelled && t.cancelled->load(std::memory_order_relaxed)) {
+        t.gone = true;
+        return;
+    }
     if (!text.empty() && !t.ws.send("{\"type\":\"text\",\"text\":" + json_string(text) + "}")) t.gone = true;
     if (!t.gone && !t.ws.send(reinterpret_cast<const char *>(pcm.data()), pcm.size() * sizeof(int16_t))) t.gone = true;
 }
 
 int on_frame(const float * s, size_t n, const char * text, void * user_data) {
     Talking & t = *static_cast<Talking *>(user_data);
+    if (t.cancelled && t.cancelled->load(std::memory_order_relaxed)) {
+        t.gone = true;
+        return 1;
+    }
     t.pcm.resize(n);
     for (size_t i = 0; i < n; i++) t.pcm[i] = (int16_t) std::lround(std::max(-1.0f, std::min(1.0f, s[i])) * 32767.0f);
     if (t.started) {
@@ -103,14 +114,18 @@ std::vector<float> samples_of(const std::string & bytes) {
  */
 class Conversation {
 public:
-    Conversation(httplib::ws::WebSocket & ws, std::shared_ptr<Served> model, std::atomic<bool> & busy)
-        : ws_(ws), model_(std::move(model)), busy_(busy), talking_{ws} {}
+    Conversation(httplib::ws::WebSocket & ws, std::shared_ptr<Served> model,
+                 std::shared_ptr<std::atomic<bool>> cancelled, std::function<void()> on_release)
+        : ws_(ws), model_(std::move(model)), cancelled_(std::move(cancelled)),
+          on_release_(std::move(on_release)), talking_{ws, cancelled_} {}
     ~Conversation() { release(); }
     Conversation(const Conversation &) = delete;
     Conversation & operator=(const Conversation &) = delete;
 
     /** Runs the conversation, whose place it frees however it ends; a failure is sent to the client as an error event. */
     void run() {
+        // Bound read() to 100 ms so reload takeover and idle zombie cleanup respond almost immediately!
+        ws_.set_read_timeout(0, 100000);
         try {
             if (start()) listen();
         } catch (const Failure & e) {
@@ -122,20 +137,41 @@ public:
     }
 
     const Talking & talking() const { return talking_; }
-    /** How the conversation ended: "hung up", "gone" or the failure's message. */
+    /** How the conversation ended: "hung up", "gone", "replaced", "idle timeout", or the failure's message. */
     const std::string & outcome() const { return outcome_; }
 
 private:
     using Dialogue = std::unique_ptr<speech_dialogue, decltype(&speech_dialogue_free)>;
 
+    bool cancelled() const { return cancelled_ && cancelled_->load(std::memory_order_relaxed); }
+
     /** Reads the start message and starts the conversation, which passes the model's first frame; false if the client went away. */
     bool start() {
         std::string message;
         httplib::ws::ReadResult got;
+        const auto wait_start = std::chrono::steady_clock::now();
         while ((got = ws_.read(message)) == httplib::ws::Timeout) {
+            if (cancelled()) {
+                outcome_ = "replaced";
+                release();
+                ws_.close();
+                return false;
+            }
+            if (std::chrono::steady_clock::now() - wait_start > std::chrono::seconds(10)) {
+                outcome_ = "start timeout";
+                release();
+                ws_.close();
+                return false;
+            }
         }
         if (got == httplib::ws::Fail) {
             outcome_ = "gone";
+            return false;
+        }
+        if (cancelled()) {
+            outcome_ = "replaced";
+            release();
+            ws_.close();
             return false;
         }
         const JsonValue start = parse(message, got);
@@ -151,6 +187,12 @@ private:
         speech_dialogue * raw = nullptr;
         check(speech_dialogue_start(request.get(), rate, on_frame, &talking_, &raw));
         dialogue_.reset(raw);
+        if (cancelled()) {
+            outcome_ = "replaced";
+            release();
+            ws_.close();
+            return false;
+        }
         if (!ws_.send("{\"type\":\"started\",\"sample_rate\":" + std::to_string(speech_model_info_sample_rate(info.get())) +
                       ",\"frame_samples\":" + std::to_string(speech_model_info_frame_samples(info.get())) + "}")) {
             outcome_ = "gone";
@@ -162,16 +204,38 @@ private:
         return !gone();
     }
 
-    /** Passes the audio heard to the conversation until the client hangs up or goes away. */
+    /** Passes the audio heard to the conversation until the client hangs up, goes away, or is replaced. */
     void listen() {
         std::string message;
+        auto last_rx = std::chrono::steady_clock::now();
         for (;;) {
-            const httplib::ws::ReadResult got = ws_.read(message);
-            if (got == httplib::ws::Fail) {
-                outcome_ = "gone";
+            if (cancelled()) {
+                outcome_ = "replaced";
+                release();
+                ws_.close();
                 return;
             }
-            if (got == httplib::ws::Timeout) continue;
+            const httplib::ws::ReadResult got = ws_.read(message);
+            if (got == httplib::ws::Fail) {
+                outcome_ = cancelled() ? "replaced" : "gone";
+                return;
+            }
+            if (got == httplib::ws::Timeout) {
+                if (cancelled()) {
+                    outcome_ = "replaced";
+                    release();
+                    ws_.close();
+                    return;
+                }
+                if (std::chrono::steady_clock::now() - last_rx > std::chrono::seconds(20)) {
+                    outcome_ = "idle timeout (no audio received)";
+                    release();
+                    ws_.close();
+                    return;
+                }
+                continue;
+            }
+            last_rx = std::chrono::steady_clock::now();
             if (got == httplib::ws::Binary) {
                 if (message.size() % 2 != 0) {
                     throw ApiError{400, "The audio is 16-bit PCM, two bytes a sample, and a message held " + std::to_string(message.size()) + " bytes.",
@@ -179,6 +243,12 @@ private:
                 }
                 const std::vector<float> samples = samples_of(message);
                 check(speech_dialogue_push(dialogue_.get(), samples.data(), samples.size()));
+                if (cancelled()) {
+                    outcome_ = "replaced";
+                    release();
+                    ws_.close();
+                    return;
+                }
                 if (gone()) return;
                 continue;
             }
@@ -211,7 +281,7 @@ private:
 
     /** Whether the client went away, which is when the frame callback stops the conversation. */
     bool gone() {
-        if (talking_.gone) outcome_ = "gone";
+        if (talking_.gone) outcome_ = cancelled() ? "replaced" : "gone";
         return talking_.gone;
     }
 
@@ -227,12 +297,13 @@ private:
         if (released_) return;
         released_ = true;
         dialogue_.reset();
-        busy_ = false;
+        if (on_release_) on_release_();
     }
 
     httplib::ws::WebSocket & ws_;
     std::shared_ptr<Served> model_;
-    std::atomic<bool> & busy_;
+    std::shared_ptr<std::atomic<bool>> cancelled_;
+    std::function<void()> on_release_;
     Talking talking_;
     Dialogue dialogue_{nullptr, speech_dialogue_free};
     bool released_ = false;
@@ -256,32 +327,58 @@ std::optional<ApiError> Dialogues::refusal(const httplib::Request & req) const {
         }
         return ApiError{404, "This server holds no speech dialogue model, which /v1/dialogue talks with. Give speech serve one.", "", ""};
     }
-    if (talking_) {
-        return ApiError{409, "A conversation is going on with the dialogue model, which holds one at a time; connect again once it has ended.", "",
-                        "conversation_in_progress"};
-    }
+    // Note: Do NOT refuse with 409 here — a new client connection seamlessly preempts any stale/reloaded session!
     return std::nullopt;
 }
 
 void Dialogues::route(httplib::Server & http) {
-    http.WebSocket("/v1/dialogue", [this](const httplib::Request & req, httplib::ws::WebSocket & ws) {
-        bool idle = false;
-        if (!talking_.compare_exchange_strong(idle, true)) {
-            ws.send(error_event({409, "A conversation is going on with the dialogue model, which holds one at a time; connect again once it has "
-                                      "ended.", "", "conversation_in_progress"}));
-            ws.close();
-            return;
+    // Instant beacon endpoint called on browser pagehide/reload to terminate any active dialogue cleanly
+    http.Post("/v1/dialogue/reset", [this](const httplib::Request &, httplib::Response & res) {
+        std::shared_ptr<std::atomic<bool>> prev;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            prev = active_cancel_;
         }
+        if (prev) prev->store(true, std::memory_order_relaxed);
+        res.set_header("Cache-Control", "no-store");
+        res.set_content("{\"ok\":true}", "application/json");
+    });
+
+    http.WebSocket("/v1/dialogue", [this](const httplib::Request & req, httplib::ws::WebSocket & ws) {
+        std::shared_ptr<std::atomic<bool>> my_cancel = std::make_shared<std::atomic<bool>>(false);
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            if (active_) {
+                if (active_cancel_) active_cancel_->store(true, std::memory_order_relaxed);
+                log("dialogue from " + req.remote_addr + " preempting previous session");
+                cv_.wait_for(lk, std::chrono::seconds(4), [this] { return !active_; });
+            }
+            if (active_) {
+                ws.send(error_event({409, "Previous conversation did not finish in time; please try again.", "", "conversation_in_progress"}));
+                ws.close();
+                return;
+            }
+            active_ = true;
+            active_cancel_ = my_cancel;
+        }
+        auto release_slot = [this, my_cancel]() {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (active_cancel_ == my_cancel) {
+                active_ = false;
+                active_cancel_.reset();
+                cv_.notify_all();
+            }
+        };
         const auto model = models_.of(SPEECH_TASK_DIALOGUE);
         if (!model) {
-            talking_ = false;
+            release_slot();
             ws.send(error_event({503, "The speech dialogue model is being replaced; connect again once it is in place.", "", "model_loading"}));
             ws.close();
             return;
         }
         log("dialogue from " + req.remote_addr + " opened");
         const Clock::time_point opened = Clock::now();
-        Conversation conversation(ws, model, talking_);
+        Conversation conversation(ws, model, my_cancel, release_slot);
         conversation.run();
         char line[160];
         std::snprintf(line, sizeof line, ": %llu frames, %.1f s of the model's audio in %.1f s, ",

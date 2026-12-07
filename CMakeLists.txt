@@ -75,6 +75,7 @@ add_library(speechcommon STATIC
     src/common/sortformer-cache.cpp
     src/common/keys-values.cpp
     src/common/expert-placement.cpp
+    src/common/expert-stream.cpp
     src/common/sampling.cpp
     src/common/sentence-segments.cpp
     src/common/log.cpp

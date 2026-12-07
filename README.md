@@ -1,3 +1,5 @@
+> **Apple Silicon (64 GB) Haru-122B Fork**: For real-time full-duplex `Haru-122B-A10B-Preview` (`61–69 ms/frame`, `99.9%` expert weight coverage) with our browser phone-call Web UI, see **[README_HARU_MAC.md](README_HARU_MAC.md)**.
+
 <p align="center"><img src="docs/images/banner.png" alt="speech.cpp" width="768"></p>
 
 <p align="center">

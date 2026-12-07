@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Haru 122B Live Call · Apple Silicon Metal</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/haru/styles.css?v=20261206d">
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">メインコンテンツへ移動</a>
+
+  <header class="topbar">
+    <div class="brand">
+      <canvas id="brand-orb" class="brand-orb" width="64" height="64" aria-hidden="true"></canvas>
+      <div class="brand-text">
+        <span class="brand-name">Haru</span>
+        <span class="brand-badge" id="model-badge">122B-A10B · Metal IQ2_S/IQ4_XS</span>
+      </div>
+    </div>
+
+    <div class="hud-bar" aria-label="推論ステータス">
+      <div class="hud-pill" id="hud-latency" title="1フレームあたりの計算時間 (リアルタイム予算 133ms)">
+        <span class="hud-dot" id="hud-dot" aria-hidden="true"></span>
+        <span class="hud-label">Frame</span>
+        <strong id="hud-ms">-- ms</strong>
+        <span class="hud-sub">/ 133ms</span>
+      </div>
+      <div class="hud-pill" id="hud-coverage" title="Arenaヒット率 / ルータ重みカバー率">
+        <span class="hud-label">Cov</span>
+        <strong id="hud-cov">--%</strong>
+        <span class="hud-sub" id="hud-hit">(hit --%)</span>
+      </div>
+      <div class="mode-switch" role="group" aria-label="推論モード">
+        <button type="button" class="mode-btn" data-mode="turbo" aria-pressed="false">Turbo</button>
+        <button type="button" class="mode-btn" data-mode="balanced" aria-pressed="false">Balanced</button>
+        <button type="button" class="mode-btn" data-mode="exact" aria-pressed="false">Exact</button>
+      </div>
+      <button type="button" class="icon-btn" id="open-settings-btn" aria-label="詳細パラメータ設定">
+        <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+        <span class="icon-btn-label">設定</span>
+      </button>
+    </div>
+  </header>
+
+  <main id="main-content" class="container">
+    <div id="alert-banner" class="alert-banner" role="alert" hidden></div>
+
+    <!-- Setup View (before call) -->
+    <section id="setup-view" class="setup-view">
+      <div class="hero">
+        <h1>フルデュプレックス音声通話</h1>
+        <p class="hero-sub">
+          同時に話して相槌や割り込みができる 7.5 Hz 対話モデル <strong>Haru-122B-A10B</strong> を、この Mac の Metal GPU + NVMe Arena で直接動かしているよ。
+        </p>
+        <div class="hero-actions">
+          <button type="button" id="start-call-btn" class="call-btn primary">
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+              <path d="M6.62 10.79a15.05 15.05 0 0 0 6.59 6.59l2.2-2.2a1 1 0 0 1 1.01-.24c1.12.37 2.33.57 3.58.57a1 1 0 0 1 1 1V20a1 1 0 0 1-1 1C10.61 21 3 13.39 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.46.57 3.58a1 1 0 0 1-.25 1.01l-2.2 2.2z"/>
+            </svg>
+            <span>通話をはじめる</span>
+          </button>
+          <span class="tip-chip" id="headphone-tip">🎧 エコー防止のためイヤホン推奨</span>
+        </div>
+      </div>
+
+      <div class="setup-grid">
+        <!-- Character Card -->
+        <div class="card">
+          <div class="card-head">
+            <h2>キャラクター設定</h2>
+            <div class="preset-row" role="group" aria-label="キャラクタープリセット">
+              <button type="button" class="chip-btn" data-preset="haru-ja">ハル（友達）</button>
+              <button type="button" class="chip-btn" data-preset="aoi-ja">アオイ（相談）</button>
+              <button type="button" class="chip-btn" data-preset="kenji-ja">ケンジ（関西弁）</button>
+              <button type="button" class="chip-btn" data-preset="haru-en">Haru (EN)</button>
+            </div>
+          </div>
+
+          <div class="form-grid">
+            <div class="field">
+              <label for="card-name">相手の名前</label>
+              <input id="card-name" type="text" value="ハル" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="card-other-name">あなたの名前</label>
+              <input id="card-other-name" type="text" value="あなた" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="card-language">言語</label>
+              <select id="card-language">
+                <option value="ja" selected>日本語 (ja)</option>
+                <option value="en">English (en)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="card-gender">性別イメージ</label>
+              <select id="card-gender">
+                <option value="">指定なし</option>
+                <option value="female" selected>女性</option>
+                <option value="male">男性</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="card-backchannel">相槌の頻度</label>
+              <select id="card-backchannel">
+                <option value="">デフォルト</option>
+                <option value="low">少なめ (low)</option>
+                <option value="mid" selected>ふつう (mid)</option>
+                <option value="high">多め (high)</option>
+              </select>
+            </div>
+            <div class="field field-checkbox">
+              <label for="opt-speak-first" class="checkbox-label">
+                <input id="opt-speak-first" type="checkbox" checked>
+                <span>相手から先に話しはじめる（おすすめ）</span>
+              </label>
+            </div>
+            <div class="field field-full">
+              <label for="card-persona">性格・話し方 (persona)</label>
+              <textarea id="card-persona" rows="2">明るくて聞き上手な友達。自然な日本語の話し言葉で、テンポよく楽しく会話する。</textarea>
+            </div>
+            <div class="field">
+              <label for="card-relationship">関係性</label>
+              <input id="card-relationship" type="text" value="気心の知れた親しい友達">
+            </div>
+            <div class="field">
+              <label for="card-situation">シチュエーション</label>
+              <input id="card-situation" type="text" value="夜のちょっとした雑談電話">
+            </div>
+          </div>
+        </div>
+
+        <!-- Voice Reference, Mic Setup & System Info -->
+        <div class="side-stack">
+          <div class="card">
+            <div class="card-head">
+              <h2>マイク入力チェック</h2>
+              <button type="button" class="chip-btn accent-outline" id="mic-test-btn" aria-pressed="false">マイクテスト</button>
+            </div>
+            <div class="field">
+              <label for="mic-device-select">使用するマイク</label>
+              <select id="mic-device-select">
+                <option value="">システム既定のマイク</option>
+              </select>
+            </div>
+            <div class="mic-meter-wrap" id="mic-meter-wrap">
+              <div class="mic-meter-track" aria-hidden="true">
+                <div class="mic-meter-fill" id="mic-test-meter" style="width: 0%"></div>
+              </div>
+              <span class="mic-meter-status" id="mic-test-status">テストを押すとマイクの入力音量を確認できるよ</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>リファレンス音声（声質）</h2>
+              <button type="button" class="chip-btn accent-outline" id="open-voice-btn">+ 声を登録</button>
+            </div>
+            <p class="card-desc">
+              3秒〜3分のきれいな音声を登録すると、その声質と話し方で Haru が安定して喋るようになるよ。
+            </p>
+            <div class="field">
+              <label for="voice-select">使用する声</label>
+              <select id="voice-select">
+                <option value="">モデル既定の声（リファレンスなし）</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="card arena-card">
+            <div class="card-head">
+              <h2>Haru-122B-Strata エンジン</h2>
+              <span class="status-tag" id="server-status-tag">接続確認中…</span>
+            </div>
+            <dl class="metrics-list">
+              <div>
+                <dt>Metal Arena</dt>
+                <dd id="info-arena">--</dd>
+              </div>
+              <div>
+                <dt>常駐エキスパート</dt>
+                <dd id="info-experts">--</dd>
+              </div>
+              <div>
+                <dt>実行モード</dt>
+                <dd id="info-mode">--</dd>
+              </div>
+              <div>
+                <dt>直近フレーム</dt>
+                <dd id="info-last-frame">--</dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Active Call View (Haru official phone-call inspired stage) -->
+    <section id="call-view" class="call-view" hidden>
+      <div class="call-header">
+        <div class="call-status-group">
+          <span class="live-indicator" id="call-live-dot" aria-hidden="true"></span>
+          <span id="call-status-text" aria-live="polite">接続中…</span>
+          <span class="call-timer" id="call-timer">00:00</span>
+        </div>
+
+        <div class="call-controls">
+          <button type="button" id="mute-btn" class="ctrl-btn" aria-pressed="false">
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+              <line x1="12" y1="19" x2="12" y2="23"></line>
+              <line x1="8" y1="23" x2="16" y2="23"></line>
+            </svg>
+            <span id="mute-label">マイク ON</span>
+          </button>
+          <button type="button" id="restart-call-btn" class="ctrl-btn" title="通話をフレッシュにやり直す">
+            <span>やり直す</span>
+          </button>
+          <button type="button" id="hangup-btn" class="ctrl-btn danger">
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+              <path d="M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .39-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85a1 1 0 0 1-1.41 0L.29 13.1a1 1 0 0 1 0-1.41C3.34 8.77 7.46 7 12 7s8.66 1.77 11.71 4.69a1 1 0 0 1 0 1.41l-2.48 2.48a1 1 0 0 1-1.41 0 11.3 11.3 0 0 0-2.66-1.85 1 1 0 0 1-.56-.9v-3.1C15.15 9.25 13.6 9 12 9z"/>
+            </svg>
+            <span>通話終了</span>
+          </button>
+          <button type="button" id="back-setup-btn" class="ctrl-btn" hidden>セットアップに戻る</button>
+        </div>
+      </div>
+
+      <!-- Dual WaveLanes (User + Model living orbs & synchronized waveform timeline) -->
+      <div class="lanes-stage" aria-label="音声波形">
+        <div class="lane-row">
+          <div class="orb-col">
+            <canvas id="user-orb" class="lane-orb" width="184" height="184" aria-hidden="true"></canvas>
+            <span class="orb-name" id="lane-user-name">あなた</span>
+          </div>
+          <canvas id="user-lane" class="lane-canvas" aria-label="あなたの声の波形"></canvas>
+        </div>
+
+        <div class="lane-row">
+          <div class="orb-col">
+            <canvas id="model-orb" class="lane-orb" width="184" height="184" aria-hidden="true"></canvas>
+            <span class="orb-name" id="lane-model-name">ハル</span>
+          </div>
+          <canvas id="model-lane" class="lane-canvas" aria-label="ハルの声の波形"></canvas>
+        </div>
+      </div>
+
+      <!-- Real-time budget & audio pipeline strip -->
+      <div class="budget-strip">
+        <div class="budget-meta">
+          <span>GPU + Arena レイテンシ予算</span>
+          <span id="budget-detail">-- ms / 133.3 ms · 重みカバー率 --%</span>
+        </div>
+        <div class="budget-track" aria-hidden="true">
+          <div class="budget-fill" id="budget-fill" style="width: 0%"></div>
+        </div>
+        <div class="io-health-strip" id="io-health-strip">
+          <span class="io-chip" id="tx-chip"><span class="io-dot tx" id="tx-dot"></span>送信 <strong id="tx-frames">0</strong>f</span>
+          <span class="io-chip" id="rx-chip"><span class="io-dot rx" id="rx-dot"></span>受信 <strong id="rx-frames">0</strong>f</span>
+          <span class="io-chip">再生バッファ <strong id="play-buf-ms">--</strong> ms</span>
+          <span class="io-chip" id="wsola-chip" hidden>WSOLA補正 <strong id="wsola-ms">0</strong> ms</span>
+          <span class="io-chip warn" id="mic-warn-chip" hidden>⚠ マイク入力が小さいか無音です</span>
+        </div>
+      </div>
+
+      <!-- Post-call recording download bar -->
+      <div id="recording-bar" class="recording-bar" hidden>
+        <span>通話の録音（左: あなた / 右: ハル）</span>
+        <a id="download-wav-link" class="chip-btn primary-chip" download="haru-122b-call.wav">ステレオ WAV を保存</a>
+      </div>
+
+      <!-- Streaming Live Transcript -->
+      <div class="transcript-panel">
+        <div class="transcript-head">
+          <h2>リアルタイム字幕（Haru 発話）</h2>
+          <button type="button" class="chip-btn" id="copy-transcript-btn">コピー</button>
+        </div>
+        <div id="transcript-body" class="transcript-body" aria-live="polite">
+          <p class="transcript-placeholder">通話をはじめると、ここに Haru の発話がリアルタイムで流れてくるよ。</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Native Modal Dialog: Advanced Audio / Sampling Settings -->
+  <dialog id="settings-dialog" class="modal-dialog" closedby="any" aria-labelledby="settings-title">
+    <div class="dialog-header">
+      <h1 id="settings-title">詳細パラメータ</h1>
+      <button type="button" class="icon-btn" id="close-settings-btn" aria-label="閉じる">✕</button>
+    </div>
+    <form method="dialog" class="dialog-body">
+      <div class="range-field">
+        <div class="range-head">
+          <label for="opt-guidance">Guidance Scale (CFG)</label>
+          <output id="val-guidance" for="opt-guidance">1.5</output>
+        </div>
+        <input id="opt-guidance" type="range" min="1.0" max="3.0" step="0.1" value="1.5">
+        <p class="field-hint">高いほどテキスト・声質への忠実度が上がる（推奨 1.3〜1.8）。</p>
+      </div>
+
+      <div class="range-field">
+        <div class="range-head">
+          <label for="opt-eop-bias">発話継続バイアス (eop_bias)</label>
+          <output id="val-eop-bias" for="opt-eop-bias">0.0</output>
+        </div>
+        <input id="opt-eop-bias" type="range" min="-2.0" max="2.0" step="0.1" value="0.0">
+        <p class="field-hint">マイナスにするとより長く話しやすく、プラスにすると早めに間を空ける。</p>
+      </div>
+
+      <div class="range-field">
+        <div class="range-head">
+          <label for="opt-temperature">Temperature</label>
+          <output id="val-temperature" for="opt-temperature">0.7</output>
+        </div>
+        <input id="opt-temperature" type="range" min="0.1" max="1.2" step="0.05" value="0.7">
+        <p class="field-hint">低めで安定した応答、高めで表現豊かな雑談になる。</p>
+      </div>
+
+      <div class="field">
+        <label for="opt-max-seconds">最大通話時間（秒）</label>
+        <input id="opt-max-seconds" type="number" min="30" max="3600" step="30" value="600">
+      </div>
+
+      <div class="dialog-footer">
+        <button type="submit" value="ok" class="call-btn primary small" autofocus>完了</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Native Modal Dialog: Register Custom Voice -->
+  <dialog id="voice-dialog" class="modal-dialog" closedby="any" aria-labelledby="voice-title">
+    <div class="dialog-header">
+      <h1 id="voice-title">リファレンス音声を登録</h1>
+      <button type="button" class="icon-btn" id="close-voice-btn" aria-label="閉じる">✕</button>
+    </div>
+    <div class="dialog-body">
+      <div class="field">
+        <label for="voice-name-input">声の名前</label>
+        <input id="voice-name-input" type="text" placeholder="例: haru-jp-voice" autocomplete="off">
+      </div>
+
+      <div class="voice-source-box">
+        <div class="field">
+          <label for="voice-file-input">WAV ファイルを選ぶ</label>
+          <input id="voice-file-input" type="file" accept="audio/wav,.wav">
+        </div>
+        <div class="divider-text">またはマイクで直接録音（5〜15秒）</div>
+        <div class="rec-row">
+          <button type="button" id="voice-rec-btn" class="chip-btn accent-outline">● 録音開始</button>
+          <span id="voice-rec-status" class="field-hint">未録音</span>
+        </div>
+        <audio id="voice-preview" controls hidden></audio>
+      </div>
+
+      <p id="voice-error" class="inline-error" role="alert" hidden></p>
+
+      <div class="dialog-footer">
+        <button type="button" class="chip-btn" id="cancel-voice-btn">キャンセル</button>
+        <button type="button" class="call-btn primary small" id="save-voice-btn">この声を登録する</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module" src="/haru/app.js?v=20261206d"></script>
+</body>
+</html>

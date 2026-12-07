@@ -1,6 +1,9 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
 #include <optional>
 
 #include "httplib.h"
@@ -37,7 +40,10 @@ public:
 private:
     ServedModels & models_;
     const Access & access_;
-    std::atomic<bool> talking_{false};
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    bool active_ = false;
+    std::shared_ptr<std::atomic<bool>> active_cancel_;
 };
 
 }  // namespace server

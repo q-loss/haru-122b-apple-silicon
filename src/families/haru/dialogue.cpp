@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 
 #include "error.h"
 
@@ -61,7 +62,14 @@ uint64_t working_bytes(const ModelFile & m) {
     // The card's tokens are at most its characters; the reference's frames are its longest seconds at the frame rate.
     const double frame_seconds = (double) m.size("haru.frame_samples") / m.size("speech.sample_rate");
     const uint64_t prompt = (uint64_t) m.size(d + "card_max_chars") + (uint64_t) std::ceil(m.f32(d + "reference_max_seconds") / frame_seconds) + 1;
-    const uint64_t rows = prompt + (uint64_t) m.size(d + "max_frames");
+    uint64_t max_frames = (uint64_t) m.size(d + "max_frames");
+    if (const char * ms = std::getenv("HARU_MAX_SECONDS"); ms && *ms) {
+        const double sec = std::atof(ms);
+        if (sec > 0.0) {
+            max_frames = std::min(max_frames, (uint64_t) std::ceil(sec / frame_seconds) + 16);
+        }
+    }
+    const uint64_t rows = prompt + max_frames;
     const std::vector<std::string> types = m.str_array(x + "layer_types");
     const uint64_t attention = (uint64_t) std::count(types.begin(), types.end(), "full_attention"), delta = types.size() - attention;
     const uint64_t keys_values = 2 * sizeof(float) * (uint64_t) m.size(x + "head_dim") * (uint64_t) m.size(x + "num_key_value_heads") * rows * attention;
@@ -70,9 +78,9 @@ uint64_t working_bytes(const ModelFile & m) {
     return keys_values + states + kComputeBytes;
 }
 
-Dialogue::Dialogue(const ModelFile & m, ggml_backend_t backend, ggml_backend_t cpu)
+Dialogue::Dialogue(const ModelFile & m, ggml_backend_t backend, ggml_backend_t cpu, ExpertStreamArena * stream)
     : m_(m), backend_(backend), tokenizer_(file_tokenizer(m)), added_(m, "haru.tokenizer"), codec_(m, backend), head_(m, backend),
-      decoder_(m, "haru.text.", backend, 0, -1, cpu) {
+      decoder_(m, "haru.text.", backend, 0, -1, cpu, stream) {
     ids_ = file_text_ids(m);
     dry_config_ = file_dry(m);
     settings_ = file_dialogue_settings(m);
@@ -163,6 +171,16 @@ DialogueFrame Dialogue::start(const std::vector<int32_t> & card, const std::vect
     codec_.reset_encoder();
     codec_.reset_decoder();
     must_speak_ = s.speak_first;
+
+    // Fast-path exact prompt KV + DeltaNet rewind when starting a repeat call with the identical card
+    if (!stages && reference.empty() && cached_prompt_rows_ > 0 && card == cached_card_ &&
+        s.speak_first == cached_speak_first_ && p.rows() == cached_prompt_rows_ &&
+        p.rows() + s.max_frames <= cached_capacity_) {
+        decoder_.rewind(cached_prompt_rows_);
+        Graph frame;
+        return emit(frame, frame.input(cached_last_hidden_, hidden_, 1), r, stages);
+    }
+
     decoder_.start(p.rows() + s.max_frames);
 
     Graph g;
@@ -179,8 +197,19 @@ DialogueFrame Dialogue::start(const std::vector<int32_t> & card, const std::vect
         stages->prompt_user_mask = p.user_mask;
         stages->embeddings.insert(stages->embeddings.end(), embeddings.begin(), embeddings.end());
     }
+    std::vector<float> last_row(rows.end() - hidden_, rows.end());
+    if (!stages && reference.empty()) {
+        decoder_.keep_states();
+        cached_card_ = card;
+        cached_speak_first_ = s.speak_first;
+        cached_prompt_rows_ = p.rows();
+        cached_capacity_ = p.rows() + s.max_frames;
+        cached_last_hidden_ = last_row;
+    } else {
+        cached_prompt_rows_ = 0;
+    }
     Graph frame;
-    return emit(frame, frame.input(std::vector<float>(rows.end() - hidden_, rows.end()), hidden_, 1), r, stages);
+    return emit(frame, frame.input(last_row, hidden_, 1), r, stages);
 }
 
 DialogueFrame Dialogue::step(const std::vector<float> & user, Randomness & r, DialogueStages * stages) {
@@ -197,6 +226,36 @@ DialogueFrame Dialogue::step(const std::vector<float> & user, Randomness & r, Di
         stages->user_latents.insert(stages->user_latents.end(), latent.begin(), latent.end());
     }
     const Clock::time_point building = Clock::now();
+    if (decoder_.turbo_active()) {
+        Graph g;
+        ggml_tensor * x = build_embed(g, {token_}, latent_last_, latent, nullptr, nullptr);
+        if (stages) g.output(x);
+        std::vector<ggml_tensor *> chosen_out, weights_out;
+        ggml_tensor * hidden = decoder_.build_turbo_rows(g, x, &chosen_out, &weights_out);
+        times_.model += seconds_since(building);
+        const Clock::time_point t_gpu0 = Clock::now();
+        DialogueFrame f = emit(g, hidden, r, stages);
+        const double gpu_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_gpu0).count();
+        decoder_.finish_turbo_step(chosen_out, weights_out, gpu_ms);
+        decoder_.advance(1);
+        if (stages) {
+            const std::vector<float> e = Graph::read(x);
+            stages->embeddings.insert(stages->embeddings.end(), e.begin(), e.end());
+        }
+        return f;
+    }
+    if (decoder_.streaming()) {
+        Graph eg;
+        ggml_tensor * x = build_embed(eg, {token_}, latent_last_, latent, nullptr, nullptr);
+        eg.output(x);
+        eg.compute(backend_, decoder_.allocator());
+        const std::vector<float> embed = Graph::read(x);
+        const std::vector<float> hidden = decoder_.run(embed, 1);
+        times_.model += seconds_since(building);
+        if (stages) stages->embeddings.insert(stages->embeddings.end(), embed.begin(), embed.end());
+        Graph frame;
+        return emit(frame, frame.input(hidden, hidden_, 1), r, stages);
+    }
     Graph g;
     ggml_tensor * x = build_embed(g, {token_}, latent_last_, latent, nullptr, nullptr);
     if (stages) g.output(x);

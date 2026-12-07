@@ -1,0 +1,15 @@
+Haru Live Call Web UI Attribution Notice
+========================================
+
+This directory (`web/`) provides a full-duplex browser phone-call interface for
+`speech.cpp` (`/v1/dialogue`).
+
+Design elements including the dual WaveLanes timeline, living voice orbs, and
+WSOLA pitch-preserving latency catch-up playback (`playback-worklet.js`) are
+inspired by and adapted from the official Haru client:
+  - higurashi-ai/Haru (https://github.com/higurashi-ai/Haru)
+  - Licensed under the Apache License, Version 2.0.
+
+The underlying inference server and C++ runtime are based on:
+  - nyosegawa/speech.cpp (https://github.com/nyosegawa/speech.cpp)
+  - Licensed under the MIT License (Copyright (c) 2026 Sakasegawa).

@@ -84,6 +84,10 @@ public:
 
     /** A loaded tensor; one the file does not hold or that was not loaded throws. */
     ggml_tensor * tensor(const std::string & name) const;
+    /** Whether the tensor `name` was loaded into a backend buffer. */
+    bool loaded(const std::string & name) const { return by_name_.count(name) > 0; }
+    /** Absolute byte offset and byte size of tensor `name` in the GGUF file (whether or not it is loaded). */
+    std::pair<uint64_t, uint64_t> tensor_file_range(const std::string & name) const;
 
     /** Whether the file has `key`, for a key that a file has only where its model has a value for it. */
     bool has(const std::string & key) const;
@@ -171,8 +175,18 @@ private:
     void allocate(const std::function<ggml_backend_t(const std::string & name)> & place);
     /** Reads the values of the allocated tensors from the file. */
     void load();
+    void try_open_denseq();
+
+    struct DenseQEntry {
+        ggml_type type = GGML_TYPE_COUNT;
+        int64_t ne[4] = {1, 1, 1, 1};
+        uint64_t off = 0;
+        uint64_t bytes = 0;
+    };
 
     std::string path_, architecture_, remedy_;
+    std::string denseq_path_;
+    std::unordered_map<std::string, DenseQEntry> denseq_;
     uint32_t version_ = 0;
     std::shared_ptr<gguf_context> gguf_;
     /** The shapes and types of every tensor of the file, which ggml reads with its metadata. */

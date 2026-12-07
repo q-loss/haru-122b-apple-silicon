@@ -12,3 +12,29 @@ __pycache__/
 *.experts.*
 *.denseq
 .DS_Store
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+credentials.json
+secrets.json
+
+# Local AI agent settings
+.claude/settings.local.json
+.codex/
+.cursor/mcp.json
+
+# Logs and personal audio
+*.log
+*.mp3
+*.m4a
+*.flac
+*.aiff
+
+# Local editor settings
+.vscode/
+.idea/

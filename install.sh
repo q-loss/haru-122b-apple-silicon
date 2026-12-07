@@ -13,6 +13,13 @@
 
 set -eu
 
+if [ "${ALLOW_UPSTREAM_INSTALL:-0}" != "1" ]; then
+    printf 'install.sh is disabled in this fork (q-loss/haru-122b-apple-silicon) because prebuilt upstream releases do not include the Apple Silicon Haru-122B optimizations.\n' >&2
+    printf 'Build from source instead: git clone --recursive https://github.com/q-loss/haru-122b-apple-silicon.git && ./scripts/build-mac.sh\n' >&2
+    printf '(Pass ALLOW_UPSTREAM_INSTALL=1 only if you explicitly want upstream nyosegawa/speech.cpp binaries.)\n' >&2
+    exit 1
+fi
+
 repository=nyosegawa/speech.cpp
 version=
 modify_path=yes

@@ -204,64 +204,29 @@ int run_installer() {
 #endif
 }
 
-int run_update(const CommandLine & line, FILE *) {
-    const std::string current = speech_version();
-    const std::string latest = latest_release();
-    if (!later_version(latest, current)) {
-        if (latest == current) std::fprintf(stderr, "%s\n", terminal::marked(terminal::Mark::Done, "speech.cpp " + current + " is the latest release").c_str());
-        else std::fprintf(stderr, "this is speech.cpp %s, and the latest release is %s\n", current.c_str(), latest.c_str());
-        return 0;
-    }
-    if (line.has("--check")) {
-        std::fprintf(stderr, "%s\n", terminal::paint(terminal::Color::Lavender, newer_release(latest) + "; speech update installs it").c_str());
-        return 0;
-    }
-    const fs::path self = this_executable();
-    if (!put_by_installer(self)) {
-#ifdef _WIN32
-        const std::string installer = kInstallPs1;
-#else
-        const std::string installer = kInstallSh;
-#endif
-        throw Failure(speech_status_name(SPEECH_ERROR_UNSUPPORTED), "",
-                      newer_release(latest) + ", but this speech, " + self.u8string() +
-                          ", was not put in place by speech.cpp's installer, so speech update leaves it alone; install the release with the "
-                          "installer, `" + installer + "`, or pull and build speech.cpp again if you built it from source");
-    }
-    std::fprintf(stderr, "%s; running the installer\n", newer_release(latest).c_str());
-    std::fflush(stderr);
-    return run_installer();
+int run_update(const CommandLine &, FILE *) {
+    std::fprintf(stderr,
+                 "speech update is disabled in this fork (q-loss/haru-122b-apple-silicon) so upstream binaries do not "
+                 "overwrite the Apple Silicon Haru-122B optimizations.\n"
+                 "Update from source instead: git pull && ./scripts/build-mac.sh\n");
+    return 1;
 }
 
 }  // namespace
 
-NewerReleaseNotice::NewerReleaseNotice(ReleaseNotice when) : when_(when) {
-    if (when == ReleaseNotice::Never || !notices_wanted()) return;
-    check_ = std::make_unique<ReleaseCheck>();
-    const std::string latest = check_->latest();
-    if (when == ReleaseNotice::AtStart && later_version(latest, speech_version())) {
-        std::fprintf(stderr, "%s\n", terminal::paint(terminal::Color::Lavender, "speech: " + newer_release(latest) + "; run speech update to install it").c_str());
-    }
-}
+NewerReleaseNotice::NewerReleaseNotice(ReleaseNotice) : when_(ReleaseNotice::Never) {}
 
-void NewerReleaseNotice::ended() {
-    if (!check_) return;
-    const std::string latest = check_->finish();
-    if (when_ == ReleaseNotice::AtEnd && later_version(latest, speech_version())) {
-        std::fprintf(stderr, "%s\n", terminal::paint(terminal::Color::Lavender, "speech: " + newer_release(latest) + "; run speech update to install it").c_str());
-    }
-}
+void NewerReleaseNotice::ended() {}
 
 Command update_command() {
     Command c;
     c.name = "update";
     c.usage = "update [--check]";
-    c.summary = "install the latest release of speech.cpp, or say whether one is out";
+    c.summary = "disabled in this fork (update from source with git pull && ./scripts/build-mac.sh)";
     c.description =
-        "Asks github.com for the latest release of speech.cpp. When it is later than this one and this speech is the one\n"
-        "speech.cpp's installer put in place, runs the installer, which downloads it, checks it against the release's\n"
-        "SHA256SUMS and replaces this version, and exits with the installer's status. A speech built from source or put\n"
-        "elsewhere is left alone, with a failure that says how to update it. Messages go to stderr.";
+        "Self-update from upstream nyosegawa/speech.cpp releases is disabled in this fork so upstream binaries do not\n"
+        "overwrite the Apple Silicon Haru-122B Metal Arena optimizations. Update by running:\n"
+        "  git pull && ./scripts/build-mac.sh";
     c.flags = {
         {"--check", "", false, "only say whether a later release is out, and install nothing"},
     };

@@ -43,6 +43,13 @@ Tested on the same Japanese multi-topic prompt (*"渋谷でパンケーキ食べ
 
 ## Quickstart (macOS Apple Silicon, 64 GB RAM recommended)
 
+### 0. Clone (with `ggml` submodule!)
+> **Important**: Use `git clone --recursive` (GitHub's "Download ZIP" does not include the `ggml` submodule).
+```bash
+git clone --recursive https://github.com/q-loss/haru-122b-apple-silicon.git
+cd haru-122b-apple-silicon
+```
+
 ### 1. Build
 ```bash
 ./scripts/build-mac.sh

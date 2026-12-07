@@ -24,6 +24,10 @@ param(
     # Windows PowerShell 5.1 on .NET Framework before 4.7 offers no TLS 1.2 unless asked, and GitHub requires it.
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
+    if ($env:ALLOW_UPSTREAM_INSTALL -ne '1') {
+        throw "install.ps1 is disabled in this fork (q-loss/haru-122b-apple-silicon) because prebuilt upstream releases do not include the Apple Silicon Haru-122B optimizations. Set ALLOW_UPSTREAM_INSTALL=1 only if you explicitly want upstream nyosegawa/speech.cpp binaries."
+    }
+
     $Repository = 'nyosegawa/speech.cpp'
 
     function Stop-Install([string] $Message) {

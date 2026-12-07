@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SPEECH="${HARU_SPEECH_BIN:-$ROOT_DIR/build/speech}"
 PROFILE="${HARU_PROFILE:-$ROOT_DIR/.cache/ja_profile.hprf}"
+PID_FILE="${HARU_PID_FILE:-$ROOT_DIR/.cache/haru-122b-server.pid}"
 PORT="${HARU_PORT:-8998}"
 HOST="${HARU_HOST:-127.0.0.1}"
 MODEL_SPEC="${HARU_MODEL_SPEC:-haru-122b-preview:iq2_s}"
@@ -13,7 +14,7 @@ if [ ! -x "$SPEECH" ]; then
   "$ROOT_DIR/scripts/build-mac.sh"
 fi
 
-mkdir -p "$(dirname "$PROFILE")"
+mkdir -p "$(dirname "$PROFILE")" "$(dirname "$PID_FILE")"
 
 # Resolve model path (either HARU_MODEL override or cached official speech.cpp pull)
 if [ -n "${HARU_MODEL:-}" ]; then
@@ -28,81 +29,49 @@ if [ ! -f "$MODEL" ]; then
   exit 1
 fi
 
-stop_existing_servers() {
-  local pids=""
-  local p cmd
-
-  # 1. Stop any running speech serve process to prevent 2x Unified Memory collision
-  for p in $(pgrep -f "speech serve" 2>/dev/null || true); do
-    [ "$p" = "$$" ] && continue
-    cmd="$(ps -p "$p" -o comm= 2>/dev/null || true)"
-    case "$cmd" in
-      *speech*) pids="$pids $p" ;;
-    esac
-  done
-
-  # 2. Check anything listening on $PORT
-  for p in $(lsof -ti "tcp:${PORT}" -sTCP:LISTEN 2>/dev/null || true); do
-    [ "$p" = "$$" ] && continue
-    cmd="$(ps -p "$p" -o comm= 2>/dev/null || true)"
-    case "$cmd" in
-      *speech*)
-        pids="$pids $p"
-        ;;
-      *)
-        echo "[ERROR] Port ${PORT} is in use by non-Haru process: PID=${p} (${cmd:-unknown})" >&2
-        echo "        Stop it manually or run with HARU_PORT=8999 $0" >&2
-        exit 1
-        ;;
-    esac
-  done
-
-  local unique_pids=""
-  for p in $pids; do
-    case " $unique_pids " in
-      *" $p "*) ;;
-      *) unique_pids="$unique_pids $p" ;;
-    esac
-  done
-  unique_pids="${unique_pids# }"
-
-  if [ -z "$unique_pids" ]; then
-    return 0
+stop_managed_server() {
+  if [ -f "$PID_FILE" ]; then
+    local old_pid cmd i
+    old_pid="$(tr -dc '0-9' < "$PID_FILE" 2>/dev/null || true)"
+    if [ -n "$old_pid" ] && [ "$old_pid" != "$$" ] && kill -0 "$old_pid" 2>/dev/null; then
+      cmd="$(ps -p "$old_pid" -o comm= 2>/dev/null || true)"
+      case "$cmd" in
+        *speech*)
+          echo "[Haru] Stopping previous server started by this repo (PID=${old_pid})..."
+          kill -TERM "$old_pid" 2>/dev/null || true
+          for i in $(seq 1 25); do
+            kill -0 "$old_pid" 2>/dev/null || break
+            sleep 0.2
+          done
+          if kill -0 "$old_pid" 2>/dev/null; then
+            echo "[Haru] Force-killing unresponsive managed server (PID=${old_pid})..."
+            kill -KILL "$old_pid" 2>/dev/null || true
+            for i in $(seq 1 10); do
+              kill -0 "$old_pid" 2>/dev/null || break
+              sleep 0.2
+            done
+          fi
+          echo "[Haru] Previous managed server stopped cleanly."
+          ;;
+      esac
+    fi
+    rm -f "$PID_FILE"
   fi
 
-  echo "[Haru] Stopping existing server process(es): ${unique_pids}"
-  kill -TERM $unique_pids 2>/dev/null || true
-
-  local i alive=""
-  for i in $(seq 1 25); do
-    alive=""
-    for p in $unique_pids; do
-      if kill -0 "$p" 2>/dev/null; then
-        alive="$alive $p"
-      fi
+  # Never kill unrelated processes listening on $PORT (even another speech.cpp instance)
+  local port_pids p cmd
+  port_pids="$(lsof -ti "tcp:${PORT}" -sTCP:LISTEN 2>/dev/null || true)"
+  if [ -n "$port_pids" ]; then
+    for p in $port_pids; do
+      cmd="$(ps -p "$p" -o comm= 2>/dev/null || true)"
+      echo "[ERROR] Port ${PORT} is already in use by PID=${p} (${cmd:-unknown})." >&2
     done
-    [ -z "$alive" ] && break
-    sleep 0.2
-  done
-
-  if [ -n "$alive" ]; then
-    echo "[Haru] Force-killing stubborn process(es):${alive}"
-    kill -KILL $alive 2>/dev/null || true
-    for i in $(seq 1 10); do
-      local still=""
-      for p in $alive; do
-        if kill -0 "$p" 2>/dev/null; then
-          still="$still $p"
-        fi
-      done
-      [ -z "$still" ] && break
-      sleep 0.2
-    done
+    echo "        Stop that process first, or launch on another port: HARU_PORT=8999 $0" >&2
+    exit 1
   fi
-  echo "[Haru] Previous server stopped cleanly."
 }
 
-stop_existing_servers
+stop_managed_server
 
 # Haru-Strata Metal Expert Arena tuning (optimal for Apple Silicon 64 GB Unified Memory)
 export HARU_STREAM=1
@@ -131,6 +100,9 @@ echo "  URL   : http://${HOST}:${PORT}/haru/"
 echo "  Model : $(basename "$MODEL")"
 echo "  Arena : ${HARU_ARENA_GB} GiB Metal Expert Arena (~99.9% weight cov)"
 echo "================================================================"
+
+# Record this process PID right before exec (exec preserves $$)
+echo "$$" > "$PID_FILE"
 
 exec "$SPEECH" serve "$MODEL" \
   --host "$HOST" \
